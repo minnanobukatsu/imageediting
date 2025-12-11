@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ScreenMarker - Browser Annotation Tool</title>
+    
+    <!-- Libraries -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/fabric.js/5.3.1/fabric.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        /* Import Noto Sans (Gothic) and Noto Serif (Mincho) */
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Noto+Serif+JP:wght@400;700&display=swap');
+        
+        body { 
+            font-family: 'Noto Sans JP', sans-serif; 
+            background-color: #f3f4f6; 
+            overflow: hidden; 
+            margin: 0;
+            padding: 0;
+        }
+        
+        /* Custom Range Slider Styling */
+        input[type="range"] { 
+            -webkit-appearance: none; 
+            background: rgba(255,255,255,0.3); 
+            border-radius: 99px; 
+            height: 6px; 
+            outline: none; 
+        }
+        input[type="range"]::-webkit-slider-thumb { 
+            -webkit-appearance: none; 
+            width: 16px; 
+            height: 16px; 
+            background: #ffffff; 
+            border: 3px solid #7c3aed; 
+            border-radius: 50%; 
+            cursor: pointer; 
+            box-shadow: 0 1px 3px rgba(0,0,0,0.3); 
+            transition: transform 0.1s;
+        }
+        input[type="range"]::-webkit-slider-thumb:hover {
+            transform: scale(1.2);
+        }
+
+        .canvas-container { 
+            margin: 0 auto; 
+            background-color: transparent;
+        }
+        
+        /* Tooltip Animation */
+        .btn-tooltip { 
+            opacity: 0; 
+            transform: translateY(5px) translateX(-50%); 
+            transition: opacity 0.2s, transform 0.2s; 
+            pointer-events: none; 
+            left: 50%;
+            white-space: nowrap;
+        }
+        .group:hover .btn-tooltip { 
+            opacity: 1; 
+            transform: translateY(0) translateX(-50%); 
+        }
+        
+        /* Animations */
+        @keyframes slideDown { 
+            from { transform: translate(-50%, -100%); opacity: 0; } 
+            to { transform: translate(-50%, 20px); opacity: 1; } 
+        }
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes popIn {
+            from { transform: scale(0.95); opacity: 0; }
+            to { transform: scale(1); opacity: 1; }
+        }
+        .error-toast { animation: slideDown 0.3s ease-out forwards; }
+        .modal-overlay { animation: fadeIn 0.2s ease-out forwards; }
+        .modal-content { animation: popIn 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards; }
+
+        /* Frame Mode Gradient */
+        .frame-mode {
+            box-shadow: 0 20px 50px rgba(0,0,0,0.2);
+            transition: all 0.3s ease;
+        }
+        
+        /* Scrollbar for Emoji Picker */
+        .emoji-grid::-webkit-scrollbar {
+            width: 6px;
+        }
+        .emoji-grid::-webkit-scrollbar-track {
+            background: #f1f1f1; 
+            border-radius: 4px;
+        }
+        .emoji-grid::-webkit-scrollbar-thumb {
+            background: #cbd5e1; 
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback } = React;
+
+        // --- Icon Component ---
+        const Icon = ({ name, size = 24, className = "" }) => {
+            const ref = useRef(null);
+            useEffect(() => {
+                if (window.lucide && ref.current) {
+                    const pascalName = name.split('-').map(s => s.charAt(0).toUpperCase() + s.slice(1)).join('');
+                    const iconDef = window.lucide.icons[pascalName];
+                    if (iconDef) {
+                        ref.current.innerHTML = '';
+                        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                        svg.setAttribute('width', size); svg.setAttribute('height', size);
+                        svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none');
+                        svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '2');
+                        svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
+                        if (className) svg.setAttribute('class', className);
+                        iconDef.forEach(([tag, attrs]) => {
+                            const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+                            Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+                            svg.appendChild(el);
+                        });
+                        ref.current.appendChild(svg);
+                    }
+                }
+            }, [name, size, className]);
+            return <span ref={ref} className={`flex items-center justify-center ${className}`}></span>;
+        };
+
+        const PRESET_COLORS = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#000000', '#ffffff'];
+        const EMOJI_LIST = ['👍', '👎', '✅', '❌', '🔥', '💡', '⚠️', '❤️', '⭐', '📍', '👆', '👇', '👀', '🎉', '💩', '🚀', '💯', '🤔', '😊', '😭', '🙏', '💪', '✨', '💤'];
+        const FONT_FAMILIES = [
+            { name: 'ゴシック', value: 'Noto Sans JP' },
+            { name: '明朝', value: 'Noto Serif JP' }
+        ];
+
+        // --- Main Application ---
+        const App = () => {
+            const [fabricCanvas, setFabricCanvas] = useState(null);
+            const [activeTool, setActiveTool] = useState('select');
+            const [color, setColor] = useState('#ef4444');
+            const [strokeWidth, setStrokeWidth] = useState(4);
+            const [fontSize, setFontSize] = useState(24);
+            const [mosaicStrength, setMosaicStrength] = useState(10);
+            const [blurStrength, setBlurStrength] = useState(0.5);
+            const [numberCounter, setNumberCounter] = useState(1);
+            const [markerOpacity, setMarkerOpacity] = useState(0.5); 
+            
+            // Text Styles
+            const [isBold, setIsBold] = useState(false);
+            const [isUnderline, setIsUnderline] = useState(false);
+            const [fontFamily, setFontFamily] = useState('Noto Sans JP');
+
+            // History Management
+            const historyRef = useRef([]); 
+            const historyStepRef = useRef(-1);
+            const [historyStateStep, setHistoryStateStep] = useState(-1);
+            const [historyMaxStep, setHistoryMaxStep] = useState(-1);
+            const isHistoryProcessing = useRef(false);
+
+            const [toastMsg, setToastMsg] = useState(null);
+            const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+            const [pickerPos, setPickerPos] = useState({ top: 0, left: 0 });
+            const emojiBtnRef = useRef(null);
+            
+            const [isFrameMode, setIsFrameMode] = useState(false);
+            const [hasObjects, setHasObjects] = useState(false);
+            const [selectedObjects, setSelectedObjects] = useState(false); 
+            const [activeObjectType, setActiveObjectType] = useState(null); 
+            const [showClearModal, setShowClearModal] = useState(false);
+
+            const stateRef = useRef({
+                activeTool: 'select',
+                color: '#ef4444',
+                strokeWidth: 4,
+                fontSize: 24,
+                mosaicStrength: 10,
+                blurStrength: 0.5,
+                numberCounter: 1,
+                markerOpacity: 0.5,
+                isBold: false,
+                isUnderline: false,
+                fontFamily: 'Noto Sans JP',
+                isDrawing: false,
+                startPos: { x: 0, y: 0 },
+                currentObject: null,
+                auxiliaryObject: null
+            });
+
+            // Sync state to ref
+            useEffect(() => {
+                stateRef.current = { 
+                    ...stateRef.current, 
+                    activeTool, color, strokeWidth, fontSize, 
+                    mosaicStrength, blurStrength, numberCounter, markerOpacity,
+                    isBold, isUnderline, fontFamily
+                };
+                
+                if (fabricCanvas) {
+                    const isSelect = activeTool === 'select';
+                    fabricCanvas.selection = isSelect;
+                    fabricCanvas.defaultCursor = isSelect ? 'default' : 'crosshair';
+                    
+                    fabricCanvas.getObjects().forEach(obj => {
+                        obj.set({ 
+                            selectable: isSelect, 
+                            evented: isSelect,
+                            lockMovementX: !isSelect,
+                            lockMovementY: !isSelect 
+                        });
+                    });
+                    
+                    if (!isSelect) fabricCanvas.discardActiveObject();
+                    fabricCanvas.requestRenderAll();
+                }
+            }, [activeTool, color, strokeWidth, fontSize, mosaicStrength, blurStrength, numberCounter, markerOpacity, isBold, isUnderline, fontFamily, fabricCanvas]);
+
+            const showToast = (msg, isError = false) => {
+                setToastMsg({ text: msg, isError });
+                setTimeout(() => setToastMsg(null), 3000);
+            };
+
+            // --- History System ---
+            const saveHistory = useCallback(() => {
+                if (!fabricCanvas || isHistoryProcessing.current) return;
+                
+                const json = JSON.stringify(fabricCanvas.toJSON());
+                const currentStep = historyStepRef.current;
+                const newHistory = historyRef.current.slice(0, currentStep + 1);
+                
+                newHistory.push(json);
+                if (newHistory.length > 30) newHistory.shift();
+                
+                historyRef.current = newHistory;
+                historyStepRef.current = newHistory.length - 1;
+                
+                setHistoryStateStep(historyStepRef.current);
+                setHistoryMaxStep(historyRef.current.length - 1);
+            }, [fabricCanvas]);
+
+            const undo = () => {
+                if (historyStepRef.current <= 0 || !fabricCanvas) return;
+                
+                isHistoryProcessing.current = true;
+                const prevStep = historyStepRef.current - 1;
+                const json = historyRef.current[prevStep];
+                
+                fabricCanvas.loadFromJSON(json, () => {
+                    fabricCanvas.renderAll();
+                    historyStepRef.current = prevStep;
+                    setHistoryStateStep(prevStep);
+                    setHasObjects(fabricCanvas.getObjects().length > 0);
+                    setSelectedObjects(false);
+                    setActiveObjectType(null);
+                    isHistoryProcessing.current = false;
+                });
+            };
+
+            const redo = () => {
+                if (historyStepRef.current >= historyRef.current.length - 1 || !fabricCanvas) return;
+                
+                isHistoryProcessing.current = true;
+                const nextStep = historyStepRef.current + 1;
+                const json = historyRef.current[nextStep];
+                
+                fabricCanvas.loadFromJSON(json, () => {
+                    fabricCanvas.renderAll();
+                    historyStepRef.current = nextStep;
+                    setHistoryStateStep(nextStep);
+                    setHasObjects(fabricCanvas.getObjects().length > 0);
+                    setSelectedObjects(false);
+                    setActiveObjectType(null);
+                    isHistoryProcessing.current = false;
+                });
+            };
+
+            // --- Text Style Helpers ---
+            const updateTextProperty = (prop, value) => {
+                if (!fabricCanvas) return;
+                const activeObj = fabricCanvas.getActiveObject();
+                
+                if (prop === 'fontWeight') setIsBold(value === 'bold');
+                if (prop === 'underline') setIsUnderline(value);
+                if (prop === 'fontFamily') setFontFamily(value);
+
+                if (activeObj && (activeObj.type === 'textbox' || activeObj.type === 'text')) {
+                    activeObj.set(prop, value);
+                    fabricCanvas.renderAll();
+                    saveHistory();
+                }
+            };
+
+            const toggleBold = () => {
+                const newVal = !isBold;
+                setIsBold(newVal);
+                updateTextProperty('fontWeight', newVal ? 'bold' : 'normal');
+            };
+
+            const toggleUnderline = () => {
+                const newVal = !isUnderline;
+                setIsUnderline(newVal);
+                updateTextProperty('underline', newVal);
+            };
+
+            const changeFontFamily = () => {
+                const currentIdx = FONT_FAMILIES.findIndex(f => f.value === fontFamily);
+                const nextFont = FONT_FAMILIES[(currentIdx + 1) % FONT_FAMILIES.length].value;
+                setFontFamily(nextFont);
+                updateTextProperty('fontFamily', nextFont);
+            };
+
+            // --- Canvas Initialization ---
+            useEffect(() => {
+                const initCanvas = () => {
+                    if (fabricCanvas) return; 
+
+                    const canvas = new fabric.Canvas('c', {
+                        width: window.innerWidth - 64,
+                        height: window.innerHeight - 180,
+                        backgroundColor: 'rgba(255, 255, 255, 0)',
+                        preserveObjectStacking: true,
+                        selection: true
+                    });
+
+                    // Styling
+                    fabric.Object.prototype.set({
+                        transparentCorners: false,
+                        cornerColor: '#ffffff',
+                        cornerStrokeColor: '#3b82f6',
+                        borderColor: '#3b82f6',
+                        cornerSize: 12,
+                        padding: 5,
+                        cornerStyle: 'circle',
+                        borderDashArray: [4, 4],
+                    });
+
+                    setFabricCanvas(canvas);
+                };
+
+                const timer = setTimeout(initCanvas, 100);
+                return () => clearTimeout(timer);
+            }, []);
+
+            // Attach History & Key Listeners
+            useEffect(() => {
+                if (!fabricCanvas) return;
+
+                const initialJson = JSON.stringify(fabricCanvas.toJSON());
+                historyRef.current = [initialJson];
+                historyStepRef.current = 0;
+                setHistoryStateStep(0);
+                setHistoryMaxStep(0);
+
+                const handleModification = () => {
+                    if (!isHistoryProcessing.current) {
+                        saveHistory();
+                        setHasObjects(fabricCanvas.getObjects().length > 0);
+                    }
+                };
+
+                const handleSelection = () => {
+                    const actives = fabricCanvas.getActiveObjects();
+                    setSelectedObjects(actives.length > 0);
+                    
+                    if (actives.length === 1) {
+                        const obj = actives[0];
+                        setActiveObjectType(obj.type);
+                        
+                        if (obj.type === 'textbox' || obj.type === 'text') {
+                            setIsBold(obj.fontWeight === 'bold');
+                            setIsUnderline(!!obj.underline);
+                            setFontFamily(obj.fontFamily || 'Noto Sans JP');
+                        }
+                    } else {
+                        setActiveObjectType(null);
+                    }
+                };
+
+                fabricCanvas.on('object:added', handleModification);
+                fabricCanvas.on('object:removed', handleModification);
+                fabricCanvas.on('object:modified', handleModification);
+                fabricCanvas.on('selection:created', handleSelection);
+                fabricCanvas.on('selection:updated', handleSelection);
+                fabricCanvas.on('selection:cleared', handleSelection);
+
+                fabricCanvas.on('mouse:down', (e) => handleMouseDown(e, fabricCanvas));
+                fabricCanvas.on('mouse:move', (e) => handleMouseMove(e, fabricCanvas));
+                fabricCanvas.on('mouse:up', (e) => handleMouseUp(e, fabricCanvas));
+
+                const handleKeyDown = (e) => {
+                    if ((e.key === 'Delete' || e.key === 'Backspace') && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+                        const actives = fabricCanvas.getActiveObjects();
+                        if (actives.length) {
+                            fabricCanvas.discardActiveObject();
+                            actives.forEach(obj => fabricCanvas.remove(obj));
+                            fabricCanvas.requestRenderAll();
+                        }
+                    }
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'z') {
+                        e.preventDefault();
+                        if (e.shiftKey) redo();
+                        else undo();
+                    }
+                };
+                window.addEventListener('keydown', handleKeyDown);
+
+                return () => {
+                    fabricCanvas.off('object:added', handleModification);
+                    fabricCanvas.off('object:removed', handleModification);
+                    fabricCanvas.off('object:modified', handleModification);
+                    fabricCanvas.off('selection:created', handleSelection);
+                    fabricCanvas.off('selection:updated', handleSelection);
+                    fabricCanvas.off('selection:cleared', handleSelection);
+                    
+                    fabricCanvas.off('mouse:down');
+                    fabricCanvas.off('mouse:move');
+                    fabricCanvas.off('mouse:up');
+                    
+                    window.removeEventListener('keydown', handleKeyDown);
+                };
+            }, [fabricCanvas, saveHistory]);
+
+            // --- Paste Handling ---
+            useEffect(() => {
+                const handlePaste = (e) => {
+                    const items = e.clipboardData?.items;
+                    if (!items) return;
+
+                    for (let i = 0; i < items.length; i++) {
+                        if (items[i].type.indexOf('image') !== -1) {
+                            e.preventDefault();
+                            const blob = items[i].getAsFile();
+                            const reader = new FileReader();
+                            reader.onload = (event) => {
+                                const imgObj = new Image();
+                                imgObj.src = event.target.result;
+                                imgObj.onload = () => {
+                                    if (fabricCanvas) {
+                                        const imgInstance = new fabric.Image(imgObj);
+                                        const maxW = fabricCanvas.width * 0.8;
+                                        const maxH = fabricCanvas.height * 0.8;
+                                        const scale = Math.min(1, maxW / imgInstance.width, maxH / imgInstance.height);
+                                        
+                                        imgInstance.set({
+                                            left: fabricCanvas.width / 2 - (imgInstance.width * scale) / 2,
+                                            top: fabricCanvas.height / 2 - (imgInstance.height * scale) / 2,
+                                            scaleX: scale,
+                                            scaleY: scale
+                                        });
+                                        
+                                        fabricCanvas.add(imgInstance);
+                                        fabricCanvas.setActiveObject(imgInstance);
+                                        setHasObjects(true);
+                                        saveHistory(); 
+                                        showToast("画像を貼り付けました");
+                                    }
+                                };
+                            };
+                            reader.readAsDataURL(blob);
+                            break; 
+                        }
+                    }
+                };
+
+                window.addEventListener('paste', handlePaste);
+                return () => window.removeEventListener('paste', handlePaste);
+            }, [fabricCanvas, saveHistory]);
+
+            // --- Drawing Logic ---
+            const handleMouseDown = (o, canvas) => {
+                const { activeTool, color, strokeWidth, markerOpacity } = stateRef.current;
+                if (activeTool === 'select' || !o.pointer) return;
+
+                stateRef.current.isDrawing = true;
+                const pointer = canvas.getPointer(o.e);
+                stateRef.current.startPos = { x: pointer.x, y: pointer.y };
+
+                let obj;
+                if (activeTool === 'rect') {
+                    obj = new fabric.Rect({
+                        left: pointer.x, top: pointer.y, width: 0, height: 0,
+                        fill: 'transparent', stroke: color, strokeWidth: strokeWidth, rx: 5, ry: 5
+                    });
+                } else if (activeTool === 'marker') {
+                    obj = new fabric.Rect({
+                        left: pointer.x, top: pointer.y, width: 0, height: 0,
+                        fill: color, stroke: 'transparent', opacity: markerOpacity, rx: 5, ry: 5
+                    });
+                } else if (activeTool === 'arrow') {
+                    const line = new fabric.Line([pointer.x, pointer.y, pointer.x, pointer.y], {
+                        strokeWidth: strokeWidth, stroke: color, originX: 'center', originY: 'center',
+                        selectable: false, evented: false
+                    });
+                    const head = new fabric.Triangle({
+                        width: strokeWidth * 3, height: strokeWidth * 3, fill: color, left: pointer.x, top: pointer.y,
+                        originX: 'center', originY: 'center', angle: 90,
+                        selectable: false, evented: false
+                    });
+                    canvas.add(line, head);
+                    stateRef.current.auxiliaryObject = { line, head };
+                    obj = null; 
+                } else if (['mosaic', 'blur'].includes(activeTool)) {
+                    obj = new fabric.Rect({
+                        left: pointer.x, top: pointer.y, width: 0, height: 0,
+                        fill: activeTool === 'mosaic' ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.3)',
+                        stroke: '#3b82f6', strokeDashArray: [5, 5], strokeWidth: 1
+                    });
+                }
+
+                if (obj) {
+                    canvas.add(obj);
+                    stateRef.current.currentObject = obj;
+                }
+            };
+
+            const handleMouseMove = (o, canvas) => {
+                if (!stateRef.current.isDrawing) return;
+                const { activeTool, startPos, currentObject, auxiliaryObject } = stateRef.current;
+                const pointer = canvas.getPointer(o.e);
+
+                if (['rect', 'marker', 'mosaic', 'blur'].includes(activeTool) && currentObject) {
+                    if (startPos.x > pointer.x) currentObject.set({ left: Math.abs(pointer.x) });
+                    if (startPos.y > pointer.y) currentObject.set({ top: Math.abs(pointer.y) });
+                    currentObject.set({ width: Math.abs(startPos.x - pointer.x) });
+                    currentObject.set({ height: Math.abs(startPos.y - pointer.y) });
+                } else if (activeTool === 'arrow' && auxiliaryObject) {
+                    const { line, head } = auxiliaryObject;
+                    line.set({ x2: pointer.x, y2: pointer.y });
+                    head.set({ left: pointer.x, top: pointer.y });
+                    const dx = pointer.x - startPos.x;
+                    const dy = pointer.y - startPos.y;
+                    head.set({ angle: Math.atan2(dy, dx) * 180 / Math.PI + 90 });
+                }
+                canvas.requestRenderAll();
+            };
+
+            const handleMouseUp = async (o, canvas) => {
+                const { isDrawing, activeTool, startPos, color, fontSize, numberCounter, mosaicStrength, blurStrength, currentObject, auxiliaryObject, isBold, isUnderline, fontFamily } = stateRef.current;
+                stateRef.current.isDrawing = false;
+                stateRef.current.currentObject = null;
+                stateRef.current.auxiliaryObject = null;
+
+                if (!canvas || activeTool === 'select') return;
+                
+                const pointer = canvas.getPointer(o.e);
+
+                const finalize = (obj, switchToSelect = true) => {
+                    if (!obj) return;
+                    if (switchToSelect) {
+                        setActiveTool('select');
+                        setTimeout(() => {
+                            obj.set({ selectable: true, evented: true });
+                            canvas.setActiveObject(obj);
+                            canvas.requestRenderAll();
+                            saveHistory(); 
+                        }, 50);
+                    } else {
+                        obj.set({ selectable: true, evented: true });
+                        saveHistory();
+                    }
+                };
+
+                if (activeTool === 'text') {
+                    const text = new fabric.Textbox('Text', {
+                        left: pointer.x, top: pointer.y,
+                        fontFamily: fontFamily, 
+                        fill: color, fontSize: fontSize,
+                        fontWeight: isBold ? 'bold' : 'normal',
+                        underline: isUnderline,
+                        width: 150, splitByGrapheme: true
+                    });
+                    canvas.add(text);
+                    finalize(text);
+                    text.enterEditing();
+                    text.selectAll();
+                } else if (activeTool === 'number') {
+                    const circle = new fabric.Circle({ radius: fontSize * 0.8, fill: color, originX: 'center', originY: 'center', stroke: 'white', strokeWidth: 2 });
+                    const numText = new fabric.Text(String(numberCounter), { fontSize: fontSize, fill: '#fff', originX: 'center', originY: 'center', fontWeight: 'bold', fontFamily: 'Noto Sans JP' });
+                    const group = new fabric.Group([circle, numText], { left: pointer.x, top: pointer.y, originX: 'center', originY: 'center', selectable: true });
+                    canvas.add(group);
+                    setNumberCounter(prev => prev + 1);
+                    finalize(group, false);
+                } else if (activeTool === 'arrow' && auxiliaryObject) {
+                    const { line, head } = auxiliaryObject;
+                    canvas.remove(line, head);
+                    const newLine = new fabric.Line([line.x1, line.y1, line.x2, line.y2], { stroke: line.stroke, strokeWidth: line.strokeWidth, originX: 'center', originY: 'center' });
+                    const newHead = new fabric.Triangle({ width: head.width, height: head.height, fill: head.fill, left: head.left, top: head.top, angle: head.angle, originX: 'center', originY: 'center' });
+                    const group = new fabric.Group([newLine, newHead], { selectable: true });
+                    canvas.add(group);
+                    finalize(group);
+                } else if (['rect', 'marker'].includes(activeTool)) {
+                    if (currentObject && currentObject.width > 5) finalize(currentObject);
+                    else if (currentObject) canvas.remove(currentObject);
+                } else if (['mosaic', 'blur'].includes(activeTool) && currentObject) {
+                    canvas.remove(currentObject);
+                    await applyImageEffect(canvas, startPos.x, startPos.y, pointer.x, pointer.y, activeTool, mosaicStrength, blurStrength);
+                    setActiveTool('select');
+                }
+            };
+
+            const applyImageEffect = (canvas, x1, y1, x2, y2, type, mosaicVal, blurVal) => {
+                return new Promise((resolve) => {
+                    const left = Math.min(x1, x2), top = Math.min(y1, y2), w = Math.abs(x1 - x2), h = Math.abs(y1 - y2);
+                    if (w < 10 || h < 10) return resolve();
+
+                    canvas.discardActiveObject();
+                    canvas.renderAll();
+
+                    const dataUrl = canvas.toDataURL({ left: left, top: top, width: w, height: h, format: 'png', multiplier: 1 });
+                    fabric.Image.fromURL(dataUrl, (img) => {
+                        img.set({ left: left, top: top, selectable: true, evented: true, scaleX: 1, scaleY: 1 });
+                        if (type === 'mosaic') img.filters.push(new fabric.Image.filters.Pixelate({ blocksize: Math.max(2, w * (mosaicVal / 1000) * 10) }));
+                        else img.filters.push(new fabric.Image.filters.Blur({ blur: blurVal }));
+                        img.applyFilters();
+                        canvas.add(img);
+                        canvas.setActiveObject(img);
+                        canvas.requestRenderAll();
+                        saveHistory();
+                        resolve();
+                    });
+                });
+            };
+
+            // --- Z-Index ---
+            const changeZIndex = (direction) => {
+                if (!fabricCanvas) return;
+                const activeObj = fabricCanvas.getActiveObject();
+                if (!activeObj) return;
+                
+                switch(direction) {
+                    case 'forward': fabricCanvas.bringForward(activeObj); break;
+                    case 'backward': fabricCanvas.sendBackwards(activeObj); break;
+                    case 'front': fabricCanvas.bringToFront(activeObj); break;
+                    case 'back': fabricCanvas.sendToBack(activeObj); break;
+                }
+                fabricCanvas.renderAll();
+                saveHistory();
+            };
+
+            // --- Emoji Picker Logic ---
+            const toggleEmojiPicker = (e) => {
+                e.preventDefault();
+                e.stopPropagation(); 
+                
+                if (!showEmojiPicker && emojiBtnRef.current) {
+                    const rect = emojiBtnRef.current.getBoundingClientRect();
+                    let left = rect.left;
+                    if (left + 230 > window.innerWidth) left = window.innerWidth - 240; 
+                    setPickerPos({ top: rect.bottom + 8, left: left });
+                }
+                setShowEmojiPicker(prev => !prev);
+            };
+
+            const insertEmoji = (emoji) => {
+                if (!fabricCanvas) return;
+                const offset = (Math.random() - 0.5) * 50;
+                const text = new fabric.Text(emoji, { 
+                    left: fabricCanvas.width / 2 + offset, top: fabricCanvas.height / 2 + offset, 
+                    fontSize: 64, selectable: true, originX: 'center', originY: 'center' 
+                });
+                fabricCanvas.add(text);
+                fabricCanvas.setActiveObject(text);
+                setActiveTool('select');
+                setShowEmojiPicker(false);
+                setHasObjects(true);
+                saveHistory();
+            };
+
+            // --- UI Actions ---
+            const triggerClearCanvas = (e) => {
+                e.preventDefault();
+                setShowClearModal(true);
+            };
+
+            const performClearCanvas = () => {
+                if (fabricCanvas) {
+                    fabricCanvas.clear();
+                    if (isFrameMode) {
+                        fabricCanvas.setBackgroundColor(new fabric.Gradient({
+                            type: 'linear', coords: { x1: 0, y1: 0, x2: fabricCanvas.width, y2: fabricCanvas.height },
+                            colorStops: [{ offset: 0, color: '#e0c3fc' }, { offset: 0.5, color: '#c0dbfc' }, { offset: 1, color: '#8ec5fc' }]
+                        }), fabricCanvas.renderAll.bind(fabricCanvas));
+                    } else {
+                        fabricCanvas.setBackgroundColor('rgba(0,0,0,0)', fabricCanvas.renderAll.bind(fabricCanvas));
+                    }
+                    setNumberCounter(1);
+                    setHasObjects(false);
+                    setActiveTool('select');
+                    saveHistory();
+                    showToast("キャンバスをクリアしました");
+                }
+                setShowClearModal(false);
+            };
+
+            const handleImageUpload = (file) => {
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (f) => {
+                    fabric.Image.fromURL(f.target.result, (img) => {
+                        const maxW = fabricCanvas.width, maxH = fabricCanvas.height;
+                        const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+                        img.set({ left: (maxW - img.width * scale) / 2, top: (maxH - img.height * scale) / 2, scaleX: scale, scaleY: scale });
+                        fabricCanvas.add(img);
+                        img.sendToBack();
+                        setActiveTool('select');
+                        setHasObjects(true);
+                        saveHistory();
+                    });
+                };
+                reader.readAsDataURL(file);
+            };
+
+            const downloadImage = () => {
+                fabricCanvas.discardActiveObject();
+                fabricCanvas.renderAll();
+                const link = document.createElement('a');
+                link.download = `screenmarker_${new Date().getTime()}.png`;
+                link.href = fabricCanvas.toDataURL({ format: 'png', quality: 1, multiplier: 2 });
+                link.click();
+            };
+
+            useEffect(() => {
+                if (!fabricCanvas) return;
+                if (isFrameMode) {
+                    fabricCanvas.setBackgroundColor(new fabric.Gradient({
+                        type: 'linear', coords: { x1: 0, y1: 0, x2: fabricCanvas.width, y2: fabricCanvas.height },
+                        colorStops: [{ offset: 0, color: '#e0c3fc' }, { offset: 0.5, color: '#c0dbfc' }, { offset: 1, color: '#8ec5fc' }]
+                    }), fabricCanvas.renderAll.bind(fabricCanvas));
+                } else {
+                    fabricCanvas.setBackgroundColor('rgba(0,0,0,0)', fabricCanvas.renderAll.bind(fabricCanvas));
+                }
+            }, [isFrameMode, fabricCanvas]);
+
+            const ToolBtn = ({ id, icon, label }) => (
+                <button type="button" onClick={() => setActiveTool(id)}
+                    className={`relative group w-10 h-10 flex items-center justify-center rounded-lg transition-all ${activeTool === id ? 'bg-purple-100 text-purple-600 border-2 border-purple-200' : 'bg-white text-gray-500 hover:bg-gray-50'}`}>
+                    <Icon name={icon} size={22} />
+                    <span className="btn-tooltip absolute -bottom-9 bg-gray-800 text-white text-[10px] px-2 py-1 rounded z-50">{label}</span>
+                </button>
+            );
+
+            return (
+                <div className="flex flex-col h-screen font-sans bg-gray-100" onDrop={(e)=>{e.preventDefault(); handleImageUpload(e.dataTransfer.files[0])}} onDragOver={(e)=>e.preventDefault()}>
+                    {toastMsg && (
+                        <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-[10000] px-6 py-3 rounded-lg shadow-xl font-bold error-toast flex items-center gap-2 ${toastMsg.isError ? 'bg-red-500 text-white' : 'bg-gray-800 text-white'}`}>
+                            <Icon name={toastMsg.isError ? "alert-circle" : "check-circle"} size={20} />{toastMsg.text}
+                        </div>
+                    )}
+
+                    {showClearModal && (
+                        <div className="fixed inset-0 z-[10001] flex items-center justify-center">
+                            <div className="absolute inset-0 bg-black/50 modal-overlay" onClick={() => setShowClearModal(false)}></div>
+                            <div className="bg-white rounded-xl shadow-2xl p-6 w-80 relative z-10 modal-content text-center">
+                                <div className="w-14 h-14 bg-red-50 text-red-500 rounded-full flex items-center justify-center mx-auto mb-4"><Icon name="trash-2" size={28} /></div>
+                                <h3 className="text-xl font-bold text-gray-800 mb-2">全消去しますか？</h3>
+                                <p className="text-gray-500 text-sm mb-6">キャンバスの内容がすべて削除されます。</p>
+                                <div className="flex gap-3"><button onClick={() => setShowClearModal(false)} className="flex-1 px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg font-bold">キャンセル</button><button onClick={performClearCanvas} className="flex-1 px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg font-bold">削除する</button></div>
+                            </div>
+                        </div>
+                    )}
+
+                    <div className="bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 text-white shadow-lg z-20 shrink-0">
+                        <div className="max-w-[1400px] mx-auto">
+                            <div className="flex flex-wrap items-center justify-between p-2 px-4 border-b border-white/20 gap-2">
+                                <div className="flex items-center gap-4">
+                                    {/* Undo/Redo */}
+                                    <div className="flex items-center gap-1 bg-black/10 rounded-full px-2 py-1">
+                                        <button type="button" onClick={undo} disabled={historyStateStep <= 0} className="p-1.5 rounded-full hover:bg-white/20 disabled:opacity-30"><Icon name="undo-2" size={18} /></button>
+                                        <button type="button" onClick={redo} disabled={historyStateStep >= historyMaxStep} className="p-1.5 rounded-full hover:bg-white/20 disabled:opacity-30"><Icon name="redo-2" size={18} /></button>
+                                    </div>
+                                    <div className="flex items-center gap-2"><span className="font-bold text-xs opacity-80">COLOR</span><div className="flex gap-1">{PRESET_COLORS.map(c => (<button key={c} onClick={() => setColor(c)} className={`w-6 h-6 rounded-full border-2 transition-transform hover:scale-110 ${color === c ? 'border-white scale-110' : 'border-transparent'}`} style={{ backgroundColor: c }} />))}</div><div className="relative w-8 h-8 ml-1 rounded-full overflow-hidden border-2 border-white/50 cursor-pointer"><input type="color" value={color} onChange={(e) => setColor(e.target.value)} className="absolute -top-2 -left-2 w-16 h-16 cursor-pointer" /><Icon name="palette" size={14} className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none" /></div></div>
+                                </div>
+
+                                <div className="flex items-center gap-4 bg-black/10 px-4 py-1.5 rounded-full border border-white/10 backdrop-blur-sm overflow-x-auto">
+                                    {/* Tool-specific Controls */}
+                                    {activeTool === 'mosaic' ? (<div className="flex items-center gap-2 whitespace-nowrap"><Icon name="grid-3x3" size={14} /><span className="text-xs font-bold">強度:</span><input type="range" min="2" max="50" value={mosaicStrength} onChange={(e) => setMosaicStrength(parseInt(e.target.value))} className="w-24" /></div>)
+                                    : activeTool === 'blur' ? (<div className="flex items-center gap-2 whitespace-nowrap"><Icon name="droplets" size={14} /><span className="text-xs font-bold">強度:</span><input type="range" min="0.1" max="1.0" step="0.05" value={blurStrength} onChange={(e) => setBlurStrength(parseFloat(e.target.value))} className="w-24" /></div>)
+                                    : (
+                                        <>
+                                            {activeTool === 'number' && <div className="flex items-center gap-1 mr-2 bg-white/20 px-2 py-0.5 rounded"><span className="text-xs font-bold">No.</span><input type="number" min="1" value={numberCounter} onChange={(e) => setNumberCounter(parseInt(e.target.value))} className="w-10 px-1 rounded text-gray-800 text-sm border-none outline-none" /></div>}
+                                            {activeTool === 'marker' && (
+                                                <div className="flex items-center gap-2 whitespace-nowrap border-r border-white/20 pr-3 mr-1">
+                                                    <Icon name="droplet" size={14} />
+                                                    <span className="text-xs font-bold">不透明度:</span>
+                                                    <input type="range" min="0.1" max="1.0" step="0.1" value={markerOpacity} onChange={(e) => setMarkerOpacity(parseFloat(e.target.value))} className="w-20" />
+                                                    <span className="text-xs w-6 text-right">{Math.round(markerOpacity * 100)}%</span>
+                                                </div>
+                                            )}
+                                            
+                                            {/* Text Style Controls */}
+                                            {(activeTool === 'text' || activeObjectType === 'textbox') && (
+                                                <div className="flex items-center gap-1 border-r border-white/20 pr-3 mr-2">
+                                                    <button onClick={toggleBold} className={`p-1.5 rounded hover:bg-white/20 transition-colors ${isBold ? 'bg-white/20' : ''}`} title="太字"><Icon name="bold" size={16} /></button>
+                                                    <button onClick={toggleUnderline} className={`p-1.5 rounded hover:bg-white/20 transition-colors ${isUnderline ? 'bg-white/20' : ''}`} title="下線"><Icon name="underline" size={16} /></button>
+                                                    <button onClick={changeFontFamily} className="flex items-center gap-1 px-2 py-1 rounded hover:bg-white/20 transition-colors ml-1 text-xs font-bold border border-white/20" title="フォント切替">
+                                                        <span style={{ fontFamily: fontFamily }}>{FONT_FAMILIES.find(f => f.value === fontFamily)?.name}</span>
+                                                        <Icon name="chevron-down" size={10} />
+                                                    </button>
+                                                </div>
+                                            )}
+
+                                            <div className="flex items-center gap-2 whitespace-nowrap"><Icon name="edit-3" size={14} /><span className="text-xs font-bold">太さ:</span><input type="range" min="1" max="20" value={strokeWidth} onChange={(e) => setStrokeWidth(parseInt(e.target.value))} className="w-20" /></div>
+                                            <div className="flex items-center gap-2 whitespace-nowrap ml-2"><Icon name="type" size={14} /><span className="text-xs font-bold">サイズ:</span><input type="range" min="12" max="120" value={fontSize} onChange={(e) => setFontSize(parseInt(e.target.value))} className="w-20" /></div>
+                                        </>
+                                    )}
+                                    {/* Z-Index Controls */}
+                                    {selectedObjects && (
+                                        <>
+                                            <div className="w-px h-4 bg-white/30 mx-2"></div>
+                                            <div className="flex items-center gap-1">
+                                                <button type="button" onClick={() => changeZIndex('forward')} className="p-1.5 rounded hover:bg-white/20" title="前面へ"><Icon name="arrow-up" size={14} /></button>
+                                                <button type="button" onClick={() => changeZIndex('backward')} className="p-1.5 rounded hover:bg-white/20" title="背面へ"><Icon name="arrow-down" size={14} /></button>
+                                                <button type="button" onClick={() => changeZIndex('front')} className="p-1.5 rounded hover:bg-white/20" title="最前面へ"><Icon name="chevrons-up" size={14} /></button>
+                                                <button type="button" onClick={() => changeZIndex('back')} className="p-1.5 rounded hover:bg-white/20" title="最背面へ"><Icon name="chevrons-down" size={14} /></button>
+                                            </div>
+                                        </>
+                                    )}
+                                </div>
+                            </div>
+                            
+                            <div className="flex flex-wrap items-center justify-between p-2 px-4 bg-white text-gray-800 shadow-md">
+                                <div className="flex bg-gray-100 p-1 rounded-xl gap-1 shadow-inner overflow-x-auto no-scrollbar relative">
+                                    <ToolBtn id="select" icon="mouse-pointer-2" label="選択・移動" />
+                                    <ToolBtn id="text" icon="type" label="テキスト" />
+                                    <ToolBtn id="number" icon="list-ordered" label="連番スタンプ" />
+                                    <ToolBtn id="rect" icon="square" label="四角枠" />
+                                    <ToolBtn id="arrow" icon="move-right" label="矢印" />
+                                    <ToolBtn id="marker" icon="highlighter" label="マーカー" />
+                                    <div className="w-px h-8 bg-gray-300 mx-1 self-center"></div>
+                                    <ToolBtn id="mosaic" icon="grid-3x3" label="範囲モザイク" />
+                                    <ToolBtn id="blur" icon="droplets" label="範囲ぼかし" />
+                                    
+                                    <button type="button" ref={emojiBtnRef} onClick={toggleEmojiPicker} 
+                                        className={`relative group w-10 h-10 flex items-center justify-center rounded-lg transition-all ${showEmojiPicker ? 'bg-yellow-100 text-yellow-600' : 'text-yellow-500 hover:bg-yellow-50'}`}>
+                                        <Icon name="smile" size={24} />
+                                    </button>
+                                </div>
+
+                                <div className="hidden md:flex flex-1 justify-center px-4">
+                                    <button type="button" onClick={() => setIsFrameMode(!isFrameMode)} className={`flex items-center gap-2 px-4 py-2 rounded-full transition-all text-sm font-bold ${isFrameMode ? 'bg-gradient-to-r from-purple-500 to-pink-500 text-white shadow-md' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}>
+                                        <Icon name={isFrameMode ? "maximize" : "minimize"} size={16} />{isFrameMode ? 'フレーム ON' : 'フレーム OFF'}
+                                    </button>
+                                </div>
+
+                                <div className="flex gap-2 ml-auto mt-2 md:mt-0">
+                                    <label className="flex items-center justify-center gap-1 w-24 h-9 bg-white border border-gray-200 text-gray-700 rounded-md hover:bg-gray-50 cursor-pointer text-xs font-bold"><Icon name="image-plus" size={14} />画像追加<input type="file" onChange={(e) => handleImageUpload(e.target.files[0])} accept="image/*" className="hidden" /></label>
+                                    <button type="button" onClick={downloadImage} className="w-10 h-9 bg-purple-600 text-white rounded-md hover:bg-purple-700 shadow-sm flex items-center justify-center"><Icon name="download" size={16} /></button>
+                                    <button type="button" onClick={triggerClearCanvas} className="w-10 h-9 bg-white border border-red-200 text-red-500 rounded-md hover:bg-red-50 flex items-center justify-center"><Icon name="trash-2" size={16} /></button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    {/* Emoji Picker Overlay (Fixed Position) */}
+                    {showEmojiPicker && (
+                        <>
+                            <div className="fixed inset-0 z-[50]" onClick={() => setShowEmojiPicker(false)}></div>
+                            <div className="fixed bg-white rounded-lg shadow-2xl p-3 grid grid-cols-4 gap-2 w-56 border border-gray-100 z-[51] animate-in fade-in slide-in-from-top-2 duration-200 emoji-grid max-h-64 overflow-y-auto" style={{ top: pickerPos.top, left: pickerPos.left }}>
+                                {EMOJI_LIST.map(e => (<button type="button" key={e} onClick={() => insertEmoji(e)} className="w-10 h-10 flex items-center justify-center text-2xl hover:bg-gray-100 rounded-lg hover:scale-110 transition-transform">{e}</button>))}
+                            </div>
+                        </>
+                    )}
+
+                    <div className="flex-1 overflow-auto bg-gray-100 flex justify-center items-center relative p-4 md:p-8">
+                        <div className={`relative transition-all duration-300 ${isFrameMode ? 'p-10 rounded-xl shadow-2xl' : 'shadow-lg border border-gray-300'}`} style={{ background: isFrameMode ? 'transparent' : 'white' }}>
+                            {!hasObjects && !isFrameMode && (
+                                <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-gray-300 z-10 animate-pulse">
+                                    <Icon name="image-plus" size={64} className="mb-4 opacity-30" />
+                                    <p className="text-sm font-bold opacity-40">画像をドラッグ＆ドロップ</p>
+                                </div>
+                            )}
+                            <div className="canvas-container bg-white relative"><canvas id="c"></canvas></div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
